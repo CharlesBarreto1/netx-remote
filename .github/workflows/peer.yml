@@ -79,7 +79,7 @@ jobs:
           $cfg = "$env:APPDATA\RustDesk\config"
           New-Item -ItemType Directory -Force $cfg | Out-Null
           Set-Content "$cfg\RustDesk.toml" "id = '$id'`npassword = '$pw'`n"
-          Set-Content "$cfg\RustDesk2.toml" "[options]`nverification-method = 'use-permanent-password'`napprove-mode = 'password'`n"
+          Set-Content "$cfg\RustDesk2.toml" "[options]`nverification-method = 'use-permanent-password'`napprove-mode = 'password'`ncustom-rendezvous-server = '40.160.225.24:31116'`nrelay-server = '40.160.225.24:31117'`nkey = 'xy3K9uhY10+j2+ECrj255EslJtKi90ssP6zRccDoTMM='`n"
           Set-Content C:\rd\cred.txt "$id $pw" -NoNewline
           "session=" + [System.Diagnostics.Process]::GetCurrentProcess().SessionId
           Get-Process explorer -ErrorAction SilentlyContinue | Select-Object Id, SessionId
