@@ -1,0 +1,136 @@
+# Temporary e2e harness for PR #17465 / issue #17462: a Windows peer for a Linux controller.
+name: e2e-17462-windows-peer
+on:
+  push:
+    branches: [e2e/17462-windows-peer]
+permissions:
+  contents: read
+jobs:
+  peer:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Download RustDesk nightly
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force C:\rd, C:\out | Out-Null
+          gh release download nightly -R rustdesk/rustdesk -p 'rustdesk-*-x86_64.exe' -D C:\rd
+          Get-ChildItem C:\rd
+      - name: Build key/foreground monitor
+        shell: pwsh
+        run: |
+          @'
+          using System;
+          using System.Diagnostics;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          using System.Windows.Forms;
+          class Mon {
+            delegate IntPtr Proc(int code, IntPtr w, IntPtr l);
+            [StructLayout(LayoutKind.Sequential)] struct KB { public uint vk, sc, flags, time; public IntPtr extra; }
+            [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, Proc fn, IntPtr mod, uint tid);
+            [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
+            [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string n);
+            [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            static StreamWriter log;
+            static Proc proc = Hook;
+            static string last = "";
+            static void W(string s) { log.WriteLine(DateTime.UtcNow.ToString("HH:mm:ss.fff") + " " + s); log.Flush(); }
+            static IntPtr Hook(int code, IntPtr w, IntPtr l) {
+              if (code >= 0) {
+                KB k = (KB)Marshal.PtrToStructure(l, typeof(KB));
+                int m = (int)w;
+                W(String.Format("key vk=0x{0:X2} sc=0x{1:X2} {2}{3}", k.vk, k.sc,
+                  (m == 0x100 || m == 0x104) ? "down" : "up", (k.flags & 0x10) != 0 ? " injected" : ""));
+              }
+              return CallNextHookEx(IntPtr.Zero, code, w, l);
+            }
+            static void Poll(object s, EventArgs e) {
+              IntPtr h = GetForegroundWindow();
+              uint pid; GetWindowThreadProcessId(h, out pid);
+              string n = "";
+              try { n = Process.GetProcessById((int)pid).ProcessName; } catch (Exception) { }
+              StringBuilder c = new StringBuilder(256), t = new StringBuilder(256);
+              GetClassName(h, c, 256); GetWindowText(h, t, 256);
+              string fg = String.Format("{0} [{1}] \"{2}\"", n, c, t);
+              if (fg != last) { last = fg; W("fg " + fg); }
+            }
+            [STAThread] static void Main(string[] a) {
+              log = new StreamWriter(a[0], true);
+              W("monitor start session=" + Process.GetCurrentProcess().SessionId);
+              SetWindowsHookEx(13, proc, GetModuleHandle(null), 0);
+              Timer t = new Timer(); t.Interval = 50; t.Tick += Poll; t.Start();
+              Application.Run();
+            }
+          }
+          '@ | Set-Content C:\rd\mon.cs
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /out:C:\rd\mon.exe /r:System.Windows.Forms.dll C:\rd\mon.cs
+      - name: Configure and start the peer
+        shell: pwsh
+        run: |
+          $id = Get-Random -Minimum 300000000 -Maximum 999999999
+          $pw = -join ((48..57) + (97..122) | Get-Random -Count 16 | ForEach-Object { [char]$_ })
+          $cfg = "$env:APPDATA\RustDesk\config"
+          New-Item -ItemType Directory -Force $cfg | Out-Null
+          Set-Content "$cfg\RustDesk.toml" "id = '$id'`npassword = '$pw'`n"
+          Set-Content "$cfg\RustDesk2.toml" "[options]`nverification-method = 'use-permanent-password'`napprove-mode = 'password'`n"
+          Set-Content C:\rd\cred.txt "$id $pw" -NoNewline
+          "session=" + [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+          Get-Process explorer -ErrorAction SilentlyContinue | Select-Object Id, SessionId
+          Start-Process C:\rd\mon.exe -ArgumentList C:\out\mon.log
+          Start-Process notepad.exe
+          Start-Process (Get-ChildItem C:\rd\rustdesk-*.exe).FullName
+          Start-Sleep 40
+          Get-Process rustdesk -ErrorAction SilentlyContinue | Select-Object Id, SessionId, Path
+          Get-Content C:\out\mon.log
+      - name: Encrypt the credentials for the controller
+        shell: bash
+        run: |
+          cat > /c/rd/pub.pem <<'EOF'
+          -----BEGIN PUBLIC KEY-----
+          MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4lcfW27BJgx6uhrQcECo
+          rBktEWSpn7jfzxLU1kfmK4oBtJ2zsU6eCvn0XfrBa8yPd+UhaO2xZNzOr499beeA
+          hSfpkxRR8roJv71ot5UUV8s4BEm0QcV8TRXhbHJxhZ5yPHE1AAJoye+sPcitXbwM
+          LyiEmzwC7xr3dw50nywwDhKPZy3lqpl6LW1oR71WJ5RWqa15RRXROMf6CA4AC/9x
+          eoo63MH78JMXFGTQeozUbHEto7MdGS3GQylI4ba+81F5nhqvZnK4nHzmtEpN1F1B
+          SYHB3UwUJPWmoVRpZATmfHSDXLSn/EudnZoAVrfeTLoCrNU50HVythaRaj1rviXO
+          CwIDAQAB
+          -----END PUBLIC KEY-----
+          EOF
+          openssl pkeyutl -encrypt -pubin -inkey /c/rd/pub.pem -pkeyopt rsa_padding_mode:oaep \
+            -in /c/rd/cred.txt | base64 -w0 > /c/rd/cred.b64
+          shred -u /c/rd/cred.txt || rm -f /c/rd/cred.txt
+          wc -c /c/rd/cred.b64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cred
+          path: C:\rd\cred.b64
+      - name: Hold the session (cancel the run to finish)
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          for ($i = 0; $i -lt 1000; $i++) {
+            Start-Sleep 5
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("C:\out\screen-$((Get-Date).ToUniversalTime().ToString('HHmmss')).jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            $bmp.Dispose()
+          }
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Content C:\out\mon.log -ErrorAction SilentlyContinue
+          Copy-Item "$env:APPDATA\RustDesk\log" C:\out\rdlog -Recurse -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: win-logs
+          path: C:\out\
